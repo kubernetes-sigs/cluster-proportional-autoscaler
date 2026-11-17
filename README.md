@@ -37,6 +37,7 @@ Usage of cluster-proportional-autoscaler:
       --leader-elect-lease-duration=15s: Duration that non-leader candidates will wait before forcing acquisition of the leader lease.
       --leader-elect-renew-deadline=10s: Duration that the acting leader will retry refreshing leadership before giving up.
       --leader-elect-retry-period=2s: Duration the LeaderElector clients should wait between tries of actions.
+      --scale-down-stabilization-window-seconds=0: Sliding window duration in seconds to stabilize scale-down recommendations (0 disables stabilization). Scales to 0 immediately when there are 0 nodes and the recommended replica count is 0.
 ```
 
 ## Running out-of-cluster
@@ -241,3 +242,7 @@ When `--leader-elect=true` is enabled, grant the ServiceAccount `get`, `create`,
   resources: ["leases"]
   verbs: ["get", "create", "update"]
 ```
+
+## Scale-down stabilization
+
+Setting `--scale-down-stabilization-window-seconds` to a positive integer buffers replica recommendations over a sliding time window and applies the maximum recommendation seen within `[now - window, now]`. Scale-up recommendations take effect immediately, while scale-down recommendations wait until higher recommendations age out of the window. When the total node count (including unschedulable nodes) reaches `0` and the controller's raw recommendation is `0`, the stabilizer bypasses the window, clears buffered history, and scales to `0` immediately.

@@ -35,24 +35,25 @@ const leaderElectJitterFactor = 1.2
 
 // AutoScalerConfig configures and runs an autoscaler server
 type AutoScalerConfig struct {
-	Target                       string
-	ConfigMap                    string
-	Namespace                    string
-	DefaultParams                configMapData
-	PollPeriodSeconds            int
-	PrintVer                     bool
-	NodeLabels                   string
-	ScaleOptimizedMode           bool
-	MaxSyncFailures              int
-	KubeConfig                   string
-	HealthzBindAddress           string
-	HealthzPort                  int
-	LeaderElect                  bool
-	LeaderElectResourceName      string
-	LeaderElectResourceNamespace string
-	LeaderElectLeaseDuration     time.Duration
-	LeaderElectRenewDeadline     time.Duration
-	LeaderElectRetryPeriod       time.Duration
+	Target                              string
+	ConfigMap                           string
+	Namespace                           string
+	DefaultParams                       configMapData
+	PollPeriodSeconds                   int
+	PrintVer                            bool
+	NodeLabels                          string
+	ScaleOptimizedMode                  bool
+	MaxSyncFailures                     int
+	KubeConfig                          string
+	HealthzBindAddress                  string
+	HealthzPort                         int
+	LeaderElect                         bool
+	LeaderElectResourceName             string
+	LeaderElectResourceNamespace        string
+	LeaderElectLeaseDuration            time.Duration
+	LeaderElectRenewDeadline            time.Duration
+	LeaderElectRetryPeriod              time.Duration
+	ScaleDownStabilizationWindowSeconds int
 }
 
 // NewAutoScalerConfig returns a Autoscaler config
@@ -120,6 +121,10 @@ func (c *AutoScalerConfig) ValidateFlags() error {
 			glog.Errorf("--leader-elect-renew-deadline (%v) must be greater than %.1f * --leader-elect-retry-period (%v)",
 				c.LeaderElectRenewDeadline, leaderElectJitterFactor, c.LeaderElectRetryPeriod)
 		}
+	}
+	if c.ScaleDownStabilizationWindowSeconds < 0 {
+		errorsFound = true
+		glog.Errorf("--scale-down-stabilization-window-seconds cannot be negative (got %d)", c.ScaleDownStabilizationWindowSeconds)
 	}
 
 	// Log all sanity check errors before returning a single error string
@@ -195,4 +200,5 @@ func (c *AutoScalerConfig) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&c.LeaderElectLeaseDuration, "leader-elect-lease-duration", c.LeaderElectLeaseDuration, "Duration that non-leader candidates will wait before forcing acquisition of the leader lease.")
 	fs.DurationVar(&c.LeaderElectRenewDeadline, "leader-elect-renew-deadline", c.LeaderElectRenewDeadline, "Duration that the acting leader will retry refreshing leadership before giving up.")
 	fs.DurationVar(&c.LeaderElectRetryPeriod, "leader-elect-retry-period", c.LeaderElectRetryPeriod, "Duration the LeaderElector clients should wait between tries of actions.")
+	fs.IntVar(&c.ScaleDownStabilizationWindowSeconds, "scale-down-stabilization-window-seconds", c.ScaleDownStabilizationWindowSeconds, "Sliding window duration in seconds to stabilize scale-down recommendations (0 disables stabilization). Scales to 0 immediately when there are 0 nodes and the recommended replica count is 0.")
 }
