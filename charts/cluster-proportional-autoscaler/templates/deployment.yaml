@@ -42,6 +42,9 @@ spec:
             {{- with ternary true false (not (empty .Values.options.alsoLogToStdErr)) }}
             - --alsologtostderr={{ . }}
             {{- end }}
+            {{- if .Values.options.emitEvents }}
+            - --emit-events=true
+            {{- end }}
             {{- with .Values.options.logBacktraceAt }}
             - --log-backtrace-at={{ . }}
             {{- end }}

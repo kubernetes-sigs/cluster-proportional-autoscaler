@@ -48,7 +48,10 @@ type AutoScaler struct {
 	leaderElection         *leaderelection.LeaderElectionConfig
 	controller             controller.Controller
 	inUpdateModeOff        bool
+	lastUpdateModeOffVer   string
 	lastUseDefaultsWarnVer string
+	lastConfigEventKey     string
+	emitEvents             bool
 	configMapName          string
 	defaultParams          map[string]string
 	pollPeriod             time.Duration
@@ -75,10 +78,22 @@ func NewAutoScaler(c *options.AutoScalerConfig) (*AutoScaler, error) {
 		return nil, err
 	}
 	initK8sClient := func() (k8sclient.K8sClient, error) {
+		var (
+			cli k8sclient.K8sClient
+			err error
+		)
 		if c.ScaleOptimizedMode {
-			return k8sclient.NewK8sClientWithCompactNodeSource(clientset, c.Namespace, c.Target, c.NodeLabels)
+			cli, err = k8sclient.NewK8sClientWithCompactNodeSource(clientset, c.Namespace, c.Target, c.NodeLabels)
+		} else {
+			cli, err = k8sclient.NewK8sClient(clientset, c.Namespace, c.Target, c.NodeLabels)
 		}
-		return k8sclient.NewK8sClient(clientset, c.Namespace, c.Target, c.NodeLabels)
+		if err != nil {
+			return nil, err
+		}
+		if emitter, ok := cli.(interface{ SetEmitEvents(bool) }); ok {
+			emitter.SetEmitEvents(c.EmitEvents)
+		}
+		return cli, nil
 	}
 	var (
 		newK8sClient   k8sclient.K8sClient
@@ -138,6 +153,7 @@ func NewAutoScaler(c *options.AutoScalerConfig) (*AutoScaler, error) {
 		k8sClient:           newK8sClient,
 		k8sClientInitFn:     initK8sClient,
 		leaderElection:      leaderElection,
+		emitEvents:          c.EmitEvents,
 		configMapName:       c.ConfigMap,
 		defaultParams:       c.DefaultParams,
 		pollPeriod:          time.Second * time.Duration(c.PollPeriodSeconds),
@@ -345,6 +361,31 @@ func (s *AutoScaler) tryPollAPIServer() {
 	}
 }
 
+func (s *AutoScaler) recordConfigMapEvent(cm *v1.ConfigMap, eventType, reason, message string) {
+	if !s.emitEvents {
+		return
+	}
+	if recorder, ok := s.k8sClient.(k8sclient.ConfigMapEventRecorder); ok {
+		recorder.RecordConfigMapEvent(cm, eventType, reason, message)
+	}
+}
+
+func (s *AutoScaler) recordInvalidConfigEvent(cm *v1.ConfigMap, err error) {
+	if err == nil {
+		return
+	}
+	key := cm.ResourceVersion
+	if key == "" {
+		key = err.Error()
+	}
+	if s.lastConfigEventKey == key {
+		return
+	}
+	s.lastConfigEventKey = key
+	s.recordConfigMapEvent(cm, v1.EventTypeWarning, "InvalidAutoscalerConfig",
+		fmt.Sprintf("ConfigMap updated with invalid config; skipping autoscaling and keeping current replicas: %v", err))
+}
+
 func (s *AutoScaler) pollAPIServer() error {
 	// Query the apiserver for the cluster status --- number of nodes and cores
 	clusterStatus, err := s.k8sClient.GetClusterStatus()
@@ -364,6 +405,9 @@ func (s *AutoScaler) pollAPIServer() error {
 
 	resolved, err := resolveConfigMap(configMap, s.defaultParams)
 	if err != nil {
+		s.inUpdateModeOff = false
+		s.lastUpdateModeOffVer = ""
+		s.recordInvalidConfigEvent(configMap, err)
 		glog.Errorf("Error parsing ConfigMap parameters: %v", err)
 		return err
 	}
@@ -372,14 +416,24 @@ func (s *AutoScaler) pollAPIServer() error {
 			glog.V(0).Infof("ConfigMap %s/%s has updateMode=Off (version=%s); skipping replica reconciliation",
 				configMap.Namespace, configMap.Name, configMap.ResourceVersion)
 			s.inUpdateModeOff = true
+			s.lastUpdateModeOffVer = configMap.ResourceVersion
+			s.recordConfigMapEvent(configMap, v1.EventTypeNormal, "UpdateModeOffRequested",
+				"Autoscaling reconciliation paused because ConfigMap updateMode is set to Off")
 		} else {
 			glog.V(4).Infof("ConfigMap %s/%s has updateMode=Off (version=%s); skipping replica reconciliation",
 				configMap.Namespace, configMap.Name, configMap.ResourceVersion)
+			if configMap.ResourceVersion != "" && configMap.ResourceVersion != s.lastUpdateModeOffVer {
+				s.lastUpdateModeOffVer = configMap.ResourceVersion
+				s.recordConfigMapEvent(configMap, v1.EventTypeNormal, "UpdateModeOffRequested",
+					"Autoscaling reconciliation paused because ConfigMap updateMode is set to Off")
+			}
 		}
 		s.lastUseDefaultsWarnVer = ""
+		s.lastConfigEventKey = ""
 		return nil
 	}
 	s.inUpdateModeOff = false
+	s.lastUpdateModeOffVer = ""
 	if resolved.warning != "" {
 		if configMap.ResourceVersion == "" || configMap.ResourceVersion != s.lastUseDefaultsWarnVer {
 			glog.Warning(resolved.warning)
@@ -395,10 +449,12 @@ func (s *AutoScaler) pollAPIServer() error {
 		// Ensure corresponding controller type and scaling params.
 		s.controller, err = plugin.EnsureController(s.controller, controllerConfigMap)
 		if err != nil || s.controller == nil {
+			s.recordInvalidConfigEvent(configMap, err)
 			glog.Errorf("Error ensuring controller: %v", err)
 			return err
 		}
 	}
+	s.lastConfigEventKey = ""
 
 	// Query the controller for the expected replicas number
 	expReplicas, err := s.controller.GetExpectedReplicas(clusterStatus)

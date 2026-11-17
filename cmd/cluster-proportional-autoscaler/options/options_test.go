@@ -211,3 +211,26 @@ func TestLeaderElectFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitEventsFlag(t *testing.T) {
+	cfg := NewAutoScalerConfig()
+	if cfg.EmitEvents {
+		t.Fatal("expected EmitEvents to default to false")
+	}
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	cfg.AddFlags(fs)
+	if err := fs.Parse([]string{
+		"--target=deployment/my-deployment",
+		"--configmap=my-autoscaler",
+		"--namespace=default",
+		"--emit-events=true",
+	}); err != nil {
+		t.Fatalf("failed to parse flags: %v", err)
+	}
+	if !cfg.EmitEvents {
+		t.Fatal("expected EmitEvents=true after parsing --emit-events=true")
+	}
+	if err := cfg.ValidateFlags(); err != nil {
+		t.Fatalf("ValidateFlags() unexpected error: %v", err)
+	}
+}
