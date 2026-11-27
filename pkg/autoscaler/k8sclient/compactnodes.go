@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 
@@ -417,8 +419,6 @@ func (c *compactNodeSource) applyEvent(eventType, name, rv []byte, n compactNode
 			delete(c.nodes, string(name))
 		}
 	case "BOOKMARK":
-	case "ERROR":
-		return fmt.Errorf("%w: watch ERROR event", errCompactRelist)
 	default:
 		return fmt.Errorf("unknown watch event type %q", eventType)
 	}
@@ -625,24 +625,53 @@ func decodeWatchStream(r io.Reader, fn func(eventType, name, rv []byte, n compac
 		if err != nil {
 			return fmt.Errorf("scan RawExtension.raw: %w", err)
 		}
+		if string(eventType) == "ERROR" {
+			return decodeWatchError(rawObj)
+		}
 		obj, err := unwrapUnknown(rawObj)
 		if err != nil {
 			return fmt.Errorf("unwrap WatchEvent object: %w", err)
 		}
-		var name, rv []byte
-		var n compactNode
-		if string(eventType) != "ERROR" {
-			if len(obj) == 0 {
-				return fmt.Errorf("watch %s event has empty object payload", eventType)
-			}
-			if name, rv, n, err = scanNode(obj); err != nil {
-				return err
-			}
+		if len(obj) == 0 {
+			return fmt.Errorf("watch %s event has empty object payload", eventType)
+		}
+		name, rv, n, err := scanNode(obj)
+		if err != nil {
+			return err
 		}
 		if err := fn(eventType, name, rv, n); err != nil {
 			return err
 		}
 	}
+}
+
+// decodeWatchError decodes the metav1.Status payload of a watch ERROR event
+// (supporting both protobuf and JSON encodings) and wraps with errCompactRelist
+// only for 410 Gone / Expired or undecodable payloads.
+func decodeWatchError(rawObj []byte) error {
+	obj, err := unwrapUnknown(rawObj)
+	if err != nil {
+		return fmt.Errorf("%w: watch ERROR event (unwrap status: %v)", errCompactRelist, err)
+	}
+	if len(obj) == 0 {
+		return fmt.Errorf("%w: watch ERROR event with empty status", errCompactRelist)
+	}
+	var st metav1.Status
+	if trimmed := bytes.TrimSpace(obj); len(trimmed) > 0 && trimmed[0] == '{' {
+		if err := json.Unmarshal(trimmed, &st); err != nil {
+			return fmt.Errorf("%w: watch ERROR event (decode JSON status: %v)", errCompactRelist, err)
+		}
+	} else if err := st.Unmarshal(obj); err != nil {
+		return fmt.Errorf("%w: watch ERROR event (decode protobuf status: %v)", errCompactRelist, err)
+	}
+	if st.Code == 0 && st.Reason == "" && st.Message == "" {
+		return fmt.Errorf("%w: watch ERROR event with unreadable status", errCompactRelist)
+	}
+	statusErr := apierrors.FromObject(&st)
+	if apierrors.IsGone(statusErr) || apierrors.IsResourceExpired(statusErr) {
+		return fmt.Errorf("%w: watch ERROR status (code=%d reason=%s message=%q)", errCompactRelist, st.Code, st.Reason, st.Message)
+	}
+	return fmt.Errorf("watch ERROR status (code=%d reason=%s message=%q)", st.Code, st.Reason, st.Message)
 }
 
 // unwrapUnknown strips the "k8s\x00" + runtime.Unknown envelope if present and returns Unknown.raw.

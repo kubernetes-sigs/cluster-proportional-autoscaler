@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -533,14 +534,32 @@ func TestParseMilliCPU(t *testing.T) {
 	}
 }
 
+func encodeRawWatchErrorEvent(tb testing.TB, rawObj []byte) []byte {
+	tb.Helper()
+	weBytes, err := (&metav1.WatchEvent{Type: string(watch.Error), Object: runtime.RawExtension{Raw: rawObj}}).Marshal()
+	if err != nil {
+		tb.Fatalf("marshal WatchEvent: %v", err)
+	}
+	envBytes, err := (&runtime.Unknown{Raw: weBytes}).Marshal()
+	if err != nil {
+		tb.Fatalf("marshal Unknown envelope: %v", err)
+	}
+	payload := append(append([]byte{}, protobufMagic...), envBytes...)
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	return append(hdr[:], payload...)
+}
+
 func TestCompactNodeSourceHeartbeatZeroAllocs(t *testing.T) {
-	rawNode, err := heavyNode("node-1", "100", false, cs(v1.ConditionTrue), "3920m").Marshal()
+	rawNode, err := heavyNode("node-1", "3920m", false, cs(v1.ConditionTrue), "100").Marshal()
 	if err != nil {
 		t.Fatalf("marshal node: %v", err)
 	}
+	wantNode := compactNode{milliCPU: 3920, ready: true}
+	wantTotals := compactTotals{nodes: 1, schedulableNodes: 1, milliCPU: 3920, schedulableMilli: 3920}
 	src := &compactNodeSource{
-		nodes:  map[string]compactNode{"node-1": {milliCPU: 3920, ready: true}},
-		totals: compactTotals{nodes: 1, schedulableNodes: 1, milliCPU: 3920, schedulableMilli: 3920},
+		nodes:  map[string]compactNode{"node-1": wantNode},
+		totals: wantTotals,
 		rv:     "100",
 	}
 	evType := []byte("MODIFIED")
@@ -554,5 +573,87 @@ func TestCompactNodeSourceHeartbeatZeroAllocs(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Errorf("scanNode+applyEvent unchanged heartbeat allocs = %v, want 0", allocs)
+	}
+	if src.totals != wantTotals {
+		t.Errorf("totals after heartbeat = %+v, want %+v", src.totals, wantTotals)
+	}
+	if got := src.nodes["node-1"]; got != wantNode {
+		t.Errorf("node after heartbeat = %+v, want %+v", got, wantNode)
+	}
+	if src.rv != "100" {
+		t.Errorf("rv after heartbeat = %q, want %q", src.rv, "100")
+	}
+}
+
+func TestDecodeWatchErrorStatus(t *testing.T) {
+	noop := func(_, _, _ []byte, _ compactNode) error { return nil }
+	pbErr := func(code int32, reason metav1.StatusReason, msg string) []byte {
+		return encodeEvents(t, watch.Event{
+			Type:   watch.Error,
+			Object: &metav1.Status{Status: metav1.StatusFailure, Code: code, Reason: reason, Message: msg},
+		})
+	}
+	tests := []struct {
+		name       string
+		frame      []byte
+		wantRelist bool
+		wantSubstr []string
+	}{
+		{"protobuf 410 Expired", pbErr(http.StatusGone, metav1.StatusReasonExpired, "too old"), true, []string{"code=410", "reason=Expired", "too old"}},
+		{"protobuf 410 Gone", pbErr(http.StatusGone, metav1.StatusReasonGone, "gone"), true, []string{"code=410", "reason=Gone"}},
+		{"protobuf 429 TooManyRequests", pbErr(http.StatusTooManyRequests, metav1.StatusReasonTooManyRequests, "overloaded"), false, []string{"code=429", "reason=TooManyRequests", "overloaded"}},
+		{"JSON 500 InternalError", encodeRawWatchErrorEvent(t, []byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":500,"reason":"InternalError","message":"etcd timeout"}`)), false, []string{"code=500", "reason=InternalError", "etcd timeout"}},
+		{"empty payload", encodeRawWatchErrorEvent(t, nil), true, nil},
+		{"malformed payload", encodeRawWatchErrorEvent(t, []byte{0xff, 0xff}), true, nil},
+		{"empty JSON object", encodeRawWatchErrorEvent(t, []byte(`{}`)), true, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := decodeWatchStream(bytes.NewReader(tc.frame), noop)
+			if err == nil {
+				t.Fatal("expected error from watch ERROR event, got nil")
+			}
+			if got := errors.Is(err, errCompactRelist); got != tc.wantRelist {
+				t.Errorf("errors.Is(err, errCompactRelist) = %v, want %v (err=%v)", got, tc.wantRelist, err)
+			}
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q missing %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+}
+
+func TestCompactNodeSourceTransientWatchErrorResumesWithoutRelist(t *testing.T) {
+	initial := testNodes()
+	added := heavyNode("n-after-transient", "8", false, cs(v1.ConditionTrue), "25")
+	tooMany := &metav1.Status{Status: metav1.StatusFailure, Code: http.StatusTooManyRequests, Reason: metav1.StatusReasonTooManyRequests, Message: "overloaded"}
+	fake := &fakeAPIServer{
+		t:     t,
+		lists: [][]byte{encodeList(t, toList(initial, "20"))},
+		watches: [][]byte{
+			encodeEvents(t, watch.Event{Type: watch.Error, Object: tooMany}),
+			encodeEvents(t, watch.Event{Type: watch.Added, Object: added}),
+		},
+	}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+
+	src := newCompactNodeSource(restClientFor(t, srv.URL), "")
+	defer src.stop()
+	if _, err := src.status(); err != nil {
+		t.Fatal(err)
+	}
+	want := informerStatus(append(append([]*v1.Node{}, initial...), added))
+	waitFor(t, "watch resume after transient ERROR", func() bool {
+		st, err := src.status()
+		return err == nil && st != nil && *st == want
+	})
+	if n := atomic.LoadInt32(&fake.nList); n != 1 {
+		t.Errorf("LIST calls = %d, want 1", n)
+	}
+	if n := atomic.LoadInt32(&fake.nWatch); n < 2 {
+		t.Errorf("WATCH calls = %d, want >= 2", n)
 	}
 }
