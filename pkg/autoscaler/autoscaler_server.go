@@ -98,6 +98,10 @@ func NewAutoScaler(c *options.AutoScalerConfig) (*AutoScaler, error) {
 		if leaseNamespace == "" {
 			leaseNamespace = c.Namespace
 		}
+		leClientset, err := kubernetes.NewForConfig(leaderElectionRestConfig(config, c.LeaderElectRenewDeadline))
+		if err != nil {
+			return nil, err
+		}
 		leaderElection = &leaderelection.LeaderElectionConfig{
 			Name: leaseName,
 			Lock: &resourcelock.LeaseLock{
@@ -105,7 +109,7 @@ func NewAutoScaler(c *options.AutoScalerConfig) (*AutoScaler, error) {
 					Name:      leaseName,
 					Namespace: leaseNamespace,
 				},
-				Client: clientset.CoordinationV1(),
+				Client: leClientset.CoordinationV1(),
 				LockConfig: resourcelock.ResourceLockConfig{
 					Identity: fmt.Sprintf("%s_%x", hostname, randBytes),
 				},
@@ -162,6 +166,15 @@ func buildKubeconfig(kubeConfigPath string) (*rest.Config, error) {
 		glog.V(1).Info("default kubeconfig loading rules failed: %v", err)
 	}
 	return cfg, err
+}
+
+// leaderElectionRestConfig returns a copy of base configured for leader
+// election Lease operations with a bounded HTTP timeout so a single hung
+// request cannot consume the entire renew deadline without retrying.
+func leaderElectionRestConfig(base *rest.Config, renewDeadline time.Duration) *rest.Config {
+	cfg := rest.CopyConfig(base)
+	cfg.Timeout = max(time.Second, renewDeadline/2)
+	return rest.AddUserAgent(cfg, "leader-election")
 }
 
 // Run periodically counts the number of nodes and cores, estimates the expected

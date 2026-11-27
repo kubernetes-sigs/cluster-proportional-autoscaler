@@ -19,8 +19,12 @@ package autoscaler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,11 +35,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	testingclock "k8s.io/utils/clock/testing"
 
+	"github.com/kubernetes-sigs/cluster-proportional-autoscaler/cmd/cluster-proportional-autoscaler/options"
 	"github.com/kubernetes-sigs/cluster-proportional-autoscaler/pkg/autoscaler/controller/laddercontroller"
 	"github.com/kubernetes-sigs/cluster-proportional-autoscaler/pkg/autoscaler/controller/linearcontroller"
 	"github.com/kubernetes-sigs/cluster-proportional-autoscaler/pkg/autoscaler/k8sclient"
@@ -771,4 +777,108 @@ type blockingPollK8sClient struct {
 func (b *blockingPollK8sClient) UpdateReplicas(expReplicas int32) error {
 	b.onPoll()
 	return b.MockK8sClient.UpdateReplicas(expReplicas)
+}
+
+func TestLeaderElectionRestConfig(t *testing.T) {
+	tests := []struct {
+		name          string
+		renewDeadline time.Duration
+		wantTimeout   time.Duration
+	}{
+		{name: "half of renew deadline", renewDeadline: 10 * time.Second, wantTimeout: 5 * time.Second},
+		{name: "exact 1s floor", renewDeadline: 2 * time.Second, wantTimeout: time.Second},
+		{name: "clamps sub-second half to 1s", renewDeadline: 1500 * time.Millisecond, wantTimeout: time.Second},
+		{name: "zero deadline clamps to 1s", renewDeadline: 0, wantTimeout: time.Second},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &rest.Config{
+				Host: "https://127.0.0.1:6443",
+				ContentConfig: rest.ContentConfig{
+					ContentType: "application/vnd.kubernetes.protobuf",
+				},
+			}
+			got := leaderElectionRestConfig(base, tc.renewDeadline)
+			if got.Timeout != tc.wantTimeout {
+				t.Errorf("Timeout = %v, want %v", got.Timeout, tc.wantTimeout)
+			}
+			if !strings.HasSuffix(got.UserAgent, "/leader-election") {
+				t.Errorf("UserAgent = %q, want suffix /leader-election", got.UserAgent)
+			}
+			if got.ContentType != base.ContentType || got.Host != base.Host {
+				t.Errorf("derived config lost base settings: got host=%q contentType=%q", got.Host, got.ContentType)
+			}
+			if base.Timeout != 0 || base.UserAgent != "" {
+				t.Errorf("base config was mutated: Timeout=%v UserAgent=%q", base.Timeout, base.UserAgent)
+			}
+		})
+	}
+}
+
+func TestNewAutoScalerLeaderElectDedicatedClientTimeout(t *testing.T) {
+	unblock := make(chan struct{})
+	var gotUserAgent atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUserAgent.Store(r.UserAgent())
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(unblock)
+		srv.Close()
+	})
+
+	kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
+	kubeconfig := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: local
+  cluster:
+    server: %s
+contexts:
+- name: local
+  context:
+    cluster: local
+    user: local
+users:
+- name: local
+  user:
+    token: test-token
+current-context: local
+`, srv.URL)
+	if err := os.WriteFile(kubeconfigPath, []byte(kubeconfig), 0600); err != nil {
+		t.Fatalf("writing kubeconfig: %v", err)
+	}
+
+	cfg := options.NewAutoScalerConfig()
+	cfg.KubeConfig = kubeconfigPath
+	cfg.Namespace = "kube-system"
+	cfg.ConfigMap = "kube-dns-autoscaler"
+	cfg.Target = "deployment/kube-dns"
+	cfg.LeaderElect = true
+	cfg.LeaderElectLeaseDuration = 6 * time.Second
+	cfg.LeaderElectRenewDeadline = 2 * time.Second
+	cfg.LeaderElectRetryPeriod = 500 * time.Millisecond
+
+	s, err := NewAutoScaler(cfg)
+	if err != nil {
+		t.Fatalf("NewAutoScaler failed: %v", err)
+	}
+
+	start := time.Now()
+	_, _, err = s.leaderElection.Lock.Get(context.Background())
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected Lease Get to time out against hung apiserver, got nil error")
+	}
+	if elapsed < 800*time.Millisecond || elapsed > 4*time.Second {
+		t.Errorf("Lease Get timeout took %v, expected ~1s", elapsed)
+	}
+	ua, _ := gotUserAgent.Load().(string)
+	if !strings.HasSuffix(ua, "/leader-election") {
+		t.Errorf("Lease request User-Agent = %q, want suffix /leader-election", ua)
+	}
 }
