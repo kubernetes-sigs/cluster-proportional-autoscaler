@@ -75,6 +75,9 @@ func NewAutoScaler(c *options.AutoScalerConfig) (*AutoScaler, error) {
 		return nil, err
 	}
 	initK8sClient := func() (k8sclient.K8sClient, error) {
+		if c.ScaleOptimizedMode {
+			return k8sclient.NewK8sClientWithCompactNodeSource(clientset, c.Namespace, c.Target, c.NodeLabels)
+		}
 		return k8sclient.NewK8sClient(clientset, c.Namespace, c.Target, c.NodeLabels)
 	}
 	var (
@@ -183,10 +186,17 @@ func leaderElectionRestConfig(base *rest.Config, renewDeadline time.Duration) *r
 func (s *AutoScaler) Run() {
 	go s.healthServer.Start()
 	if s.leaderElection == nil {
+		defer s.stopK8sClient()
 		s.runPollLoop(s.stopCh, nil)
 		return
 	}
 	s.runWithLeaderElection()
+}
+
+func (s *AutoScaler) stopK8sClient() {
+	if stopper, ok := s.k8sClient.(interface{ Stop() }); ok {
+		stopper.Stop()
+	}
 }
 
 // Stop signals the autoscaler loop and leader election to shut down gracefully.
@@ -240,6 +250,7 @@ func (s *AutoScaler) runWithLeaderElection() {
 		OnStartedLeading: func(leaderCtx context.Context) {
 			leaderMu.Lock()
 			defer leaderMu.Unlock()
+			defer s.stopK8sClient()
 			if leaderCtx.Err() != nil || isClosed(s.stopCh) {
 				return
 			}
