@@ -882,3 +882,150 @@ current-context: local
 		t.Errorf("Lease request User-Agent = %q, want suffix /leader-election", ua)
 	}
 }
+
+func TestPollAPIServer_InvalidConfigEvent(t *testing.T) {
+	cm := &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "my-autoscaler", ResourceVersion: "1"},
+		Data:       map[string]string{"linear": `{"coresPerReplica": 0, "nodesPerReplica": 10, "min": 1}`},
+	}
+	mockK8s := &k8sclient.MockK8sClient{NumOfNodes: 20, ConfigMap: cm}
+	s := &AutoScaler{
+		k8sClient:           mockK8s,
+		emitEvents:          true,
+		clock:               testingclock.NewFakeClock(time.Now()),
+		pollPeriod:          10 * time.Second,
+		configMapName:       "my-autoscaler",
+		lastPollCycleHealth: newHealthInfo(),
+		healthServer:        mockHealthServer{},
+	}
+
+	if err := s.pollAPIServer(); err != nil || len(mockK8s.Events) != 0 {
+		t.Fatalf("valid poll: err=%v events=%v", err, mockK8s.Events)
+	}
+
+	// Invalid ConfigMap emits one Warning InvalidAutoscalerConfig and deduplicates on same RV.
+	cm.ResourceVersion = "2"
+	cm.Data["linear"] = `{not-json`
+	if err := s.pollAPIServer(); err == nil {
+		t.Fatal("expected error for invalid ConfigMap")
+	}
+	if err := s.pollAPIServer(); err == nil {
+		t.Fatal("expected error on repeated invalid poll")
+	}
+	if len(mockK8s.Events) != 1 || mockK8s.Events[0].EventType != v1.EventTypeWarning || mockK8s.Events[0].Reason != "InvalidAutoscalerConfig" {
+		t.Fatalf("events after repeated rv=2 = %+v, want 1 Warning InvalidAutoscalerConfig", mockK8s.Events)
+	}
+
+	// Bumping RV while still invalid re-emits.
+	cm.ResourceVersion = "3"
+	if err := s.pollAPIServer(); err == nil {
+		t.Fatal("expected error for rv=3")
+	}
+	if len(mockK8s.Events) != 2 {
+		t.Fatalf("events after rv=3 = %d, want 2", len(mockK8s.Events))
+	}
+
+	// Recovery clears dedup key so a later invalid ConfigMap re-emits even with a reused RV.
+	cm.ResourceVersion = "4"
+	cm.Data["linear"] = `{"coresPerReplica": 0, "nodesPerReplica": 10, "min": 1}`
+	if err := s.pollAPIServer(); err != nil {
+		t.Fatalf("recovery poll failed: %v", err)
+	}
+	cm.ResourceVersion = "3"
+	cm.Data["linear"] = `{bad-again`
+	if err := s.pollAPIServer(); err == nil {
+		t.Fatal("expected error on re-break")
+	}
+	if len(mockK8s.Events) != 3 {
+		t.Fatalf("events after recovery and re-break = %d, want 3", len(mockK8s.Events))
+	}
+
+	// Invalid updateMode from resolveConfigMap also emits Warning InvalidAutoscalerConfig and deduplicates per RV.
+	cm.ResourceVersion = "5"
+	cm.Data["linear"] = `{"coresPerReplica": 0, "nodesPerReplica": 10, "min": 1}`
+	cm.Data["updateMode"] = "Bogus"
+	if err := s.pollAPIServer(); err == nil {
+		t.Fatal("expected error for invalid updateMode")
+	}
+	if err := s.pollAPIServer(); err == nil {
+		t.Fatal("expected repeated error for invalid updateMode")
+	}
+	if len(mockK8s.Events) != 4 || mockK8s.Events[3].EventType != v1.EventTypeWarning || mockK8s.Events[3].Reason != "InvalidAutoscalerConfig" {
+		t.Fatalf("events after invalid updateMode = %+v, want 4th Warning InvalidAutoscalerConfig", mockK8s.Events)
+	}
+
+	// updateMode=Off emits Normal UpdateModeOffRequested once per RV, re-emits on RV change, and resets invalid-config dedup.
+	cm.ResourceVersion = "6"
+	cm.Data["updateMode"] = "Off"
+	if err := s.pollAPIServer(); err != nil {
+		t.Fatalf("updateMode=Off poll failed: %v", err)
+	}
+	if err := s.pollAPIServer(); err != nil {
+		t.Fatalf("repeated updateMode=Off poll failed: %v", err)
+	}
+	if len(mockK8s.Events) != 5 || mockK8s.Events[4].EventType != v1.EventTypeNormal || mockK8s.Events[4].Reason != "UpdateModeOffRequested" {
+		t.Fatalf("events after updateMode=Off = %+v, want 5th Normal UpdateModeOffRequested", mockK8s.Events)
+	}
+
+	cm.ResourceVersion = "7"
+	if err := s.pollAPIServer(); err != nil {
+		t.Fatalf("updateMode=Off rv=7 poll failed: %v", err)
+	}
+	if len(mockK8s.Events) != 6 || mockK8s.Events[5].Reason != "UpdateModeOffRequested" {
+		t.Fatalf("events after updateMode=Off rv=7 = %+v, want 6th UpdateModeOffRequested", mockK8s.Events)
+	}
+
+	// Returning to Auto and back to Off re-emits UpdateModeOffRequested even with reused RV.
+	cm.ResourceVersion = "8"
+	cm.Data["updateMode"] = "Auto"
+	if err := s.pollAPIServer(); err != nil {
+		t.Fatalf("return to Auto failed: %v", err)
+	}
+	cm.ResourceVersion = "7"
+	cm.Data["updateMode"] = "Off"
+	if err := s.pollAPIServer(); err != nil {
+		t.Fatalf("re-pause failed: %v", err)
+	}
+	if len(mockK8s.Events) != 7 || mockK8s.Events[6].Reason != "UpdateModeOffRequested" {
+		t.Fatalf("events after Auto->Off re-pause = %+v, want 7th UpdateModeOffRequested", mockK8s.Events)
+	}
+
+	// Breaking ConfigMap after Off emits InvalidAutoscalerConfig even if RV matches a prior invalid RV.
+	cm.ResourceVersion = "5"
+	cm.Data["updateMode"] = "Auto"
+	cm.Data["useDefaults"] = "maybe"
+	if err := s.pollAPIServer(); err == nil {
+		t.Fatal("expected error for invalid useDefaults")
+	}
+	if len(mockK8s.Events) != 8 || mockK8s.Events[7].EventType != v1.EventTypeWarning || mockK8s.Events[7].Reason != "InvalidAutoscalerConfig" {
+		t.Fatalf("events after Off->invalid useDefaults = %+v, want 8th Warning InvalidAutoscalerConfig", mockK8s.Events)
+	}
+
+	// Default emitEvents=false emits no ConfigMap events on invalid config or updateMode=Off.
+	disabledMock := &k8sclient.MockK8sClient{
+		NumOfNodes: 20,
+		ConfigMap: &v1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "my-autoscaler", ResourceVersion: "1"},
+			Data:       map[string]string{"updateMode": "Off"},
+		},
+	}
+	disabledScaler := &AutoScaler{
+		k8sClient:           disabledMock,
+		clock:               testingclock.NewFakeClock(time.Now()),
+		pollPeriod:          10 * time.Second,
+		configMapName:       "my-autoscaler",
+		lastPollCycleHealth: newHealthInfo(),
+		healthServer:        mockHealthServer{},
+	}
+	if err := disabledScaler.pollAPIServer(); err != nil {
+		t.Fatalf("disabled emitEvents updateMode=Off poll failed: %v", err)
+	}
+	disabledMock.ConfigMap.ResourceVersion = "2"
+	disabledMock.ConfigMap.Data["updateMode"] = "Bogus"
+	if err := disabledScaler.pollAPIServer(); err == nil {
+		t.Fatal("expected error for invalid updateMode")
+	}
+	if len(disabledMock.Events) != 0 {
+		t.Fatalf("expected 0 events when emitEvents=false, got %+v", disabledMock.Events)
+	}
+}

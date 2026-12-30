@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	v1 "k8s.io/api/core/v1"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -36,6 +38,27 @@ import (
 
 	"github.com/golang/glog"
 )
+
+// ConfigMapEventRecorder is implemented by K8sClient implementations that can emit
+// Kubernetes Events referencing the autoscaler ConfigMap.
+type ConfigMapEventRecorder interface {
+	RecordConfigMapEvent(cm *v1.ConfigMap, eventType, reason, message string)
+}
+
+const (
+	eventRecordTimeout   = 5 * time.Second
+	eventDedupWindow     = 30 * time.Minute
+	eventSourceComponent = "cluster-proportional-autoscaler"
+)
+
+type lastEvent struct {
+	uid             types.UID
+	resourceVersion string
+	eventType       string
+	reason          string
+	message         string
+	at              time.Time
+}
 
 // K8sClient - Wraps all needed client functionalities for autoscaler
 type K8sClient interface {
@@ -62,6 +85,14 @@ type k8sClient struct {
 	stopCh        chan struct{}
 	stopOnce      sync.Once
 	compact       *compactNodeSource
+	emitEvents    bool
+	eventSeq      uint64
+	lastEvents    map[string]lastEvent
+}
+
+// SetEmitEvents enables or disables best-effort Kubernetes Event emission.
+func (k *k8sClient) SetEmitEvents(enabled bool) {
+	k.emitEvents = enabled
 }
 
 // Stop terminates background node watch/informer goroutines owned by this client.
@@ -225,6 +256,83 @@ func (k *k8sClient) UpdateConfigMap(namespace, configmap string, params map[stri
 	return cm, nil
 }
 
+func (k *k8sClient) emitEvent(ref v1.ObjectReference, eventType, reason, message string) {
+	if !k.emitEvents || ref.Name == "" || k.clientset == nil || k.clientset.CoreV1() == nil {
+		return
+	}
+	ns := ref.Namespace
+	if ns == "" {
+		ns = k.GetNamespace()
+		ref.Namespace = ns
+	}
+
+	nowTime := time.Now()
+	objKey := fmt.Sprintf("%s/%s/%s", ref.Kind, ns, ref.Name)
+	if k.lastEvents == nil {
+		k.lastEvents = make(map[string]lastEvent)
+	}
+	if prev, ok := k.lastEvents[objKey]; ok &&
+		prev.uid == ref.UID &&
+		prev.resourceVersion == ref.ResourceVersion &&
+		prev.eventType == eventType &&
+		prev.reason == reason &&
+		prev.message == message &&
+		nowTime.Sub(prev.at) < eventDedupWindow {
+		return
+	}
+
+	k.eventSeq++
+	now := metav1.NewTime(nowTime)
+	ev := &v1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("%s.%x.%x", strings.ToLower(ref.Name), nowTime.UnixNano(), k.eventSeq),
+			Namespace: ns,
+		},
+		InvolvedObject: ref,
+		Reason:         reason,
+		Message:        message,
+		Type:           eventType,
+		Source:         v1.EventSource{Component: eventSourceComponent},
+		FirstTimestamp: now,
+		LastTimestamp:  now,
+		Count:          1,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), eventRecordTimeout)
+	defer cancel()
+	if _, err := k.clientset.CoreV1().Events(ns).Create(ctx, ev, metav1.CreateOptions{}); err != nil {
+		delete(k.lastEvents, objKey)
+		glog.V(2).Infof("Failed to record Event %s on %s %s/%s: %v", reason, ref.Kind, ns, ref.Name, err)
+		return
+	}
+	k.lastEvents[objKey] = lastEvent{
+		uid:             ref.UID,
+		resourceVersion: ref.ResourceVersion,
+		eventType:       eventType,
+		reason:          reason,
+		message:         message,
+		at:              nowTime,
+	}
+}
+
+// RecordConfigMapEvent creates a best-effort Kubernetes Event referencing the given ConfigMap.
+func (k *k8sClient) RecordConfigMapEvent(cm *v1.ConfigMap, eventType, reason, message string) {
+	if cm == nil || cm.Name == "" {
+		return
+	}
+	ns := cm.Namespace
+	if ns == "" {
+		ns = k.GetNamespace()
+	}
+	k.emitEvent(v1.ObjectReference{
+		APIVersion:      "v1",
+		Kind:            "ConfigMap",
+		Namespace:       ns,
+		Name:            cm.Name,
+		UID:             cm.UID,
+		ResourceVersion: cm.ResourceVersion,
+	}, eventType, reason, message)
+}
+
 // ClusterStatus defines the cluster status
 type ClusterStatus struct {
 	TotalNodes       int32
@@ -286,16 +394,85 @@ func (k *k8sClient) UpdateReplicas(expReplicas int32) (err error) {
 	return nil
 }
 
-func (k *k8sClient) UpdateTargetReplicas(expReplicas int32, target target) (prevReplicas int32, err error) {
-	prevReplicas, err = k.updateReplicasAppsV1(expReplicas, target)
-	if err == nil || !apierrors.IsForbidden(err) {
-		return prevReplicas, err
+func targetKindAndAPIVersion(kind string) (string, string) {
+	switch strings.ToLower(kind) {
+	case "deployment", "deployments":
+		return "Deployment", "apps/v1"
+	case "replicaset", "replicasets":
+		return "ReplicaSet", "apps/v1"
+	case "statefulset", "statefulsets":
+		return "StatefulSet", "apps/v1"
+	case "replicationcontroller", "replicationcontrollers":
+		return "ReplicationController", "v1"
+	default:
+		return kind, "apps/v1"
 	}
-	glog.V(1).Infof("Falling back to extensions/v1beta1, error using apps/v1: %v", err)
+}
 
+func mergeScaleMeta(base, updated metav1.ObjectMeta) metav1.ObjectMeta {
+	if updated.UID != "" {
+		base.UID = updated.UID
+	}
+	if updated.ResourceVersion != "" {
+		base.ResourceVersion = updated.ResourceVersion
+	}
+	return base
+}
+
+func (k *k8sClient) recordRescaleEvent(target target, apiVersion, kind string, meta metav1.ObjectMeta, expReplicas int32, err error) {
+	if !k.emitEvents {
+		return
+	}
+	var sn, tn, sc, tc int32
+	if k.clusterStatus != nil {
+		sn = k.clusterStatus.SchedulableNodes
+		tn = k.clusterStatus.TotalNodes
+		sc = k.clusterStatus.SchedulableCores
+		tc = k.clusterStatus.TotalCores
+	}
+	reasonStr := fmt.Sprintf("cluster status (SchedulableNodes=%d, TotalNodes=%d, SchedulableCores=%d, TotalCores=%d)", sn, tn, sc, tc)
+	ref := v1.ObjectReference{
+		APIVersion:      apiVersion,
+		Kind:            kind,
+		Namespace:       k.GetNamespace(),
+		Name:            target.name,
+		UID:             meta.UID,
+		ResourceVersion: meta.ResourceVersion,
+	}
+	if err != nil {
+		k.emitEvent(ref, v1.EventTypeWarning, "FailedRescale",
+			fmt.Sprintf("New size: %d; reason: %s; error: %v", expReplicas, reasonStr, err))
+		return
+	}
+	k.emitEvent(ref, v1.EventTypeNormal, "SuccessfulRescale",
+		fmt.Sprintf("New size: %d; reason: %s", expReplicas, reasonStr))
+}
+
+func (k *k8sClient) UpdateTargetReplicas(expReplicas int32, target target) (prevReplicas int32, err error) {
+	kind, apiVersion := targetKindAndAPIVersion(target.kind)
+	prevReplicas, meta, appsV1Err := k.updateReplicasAppsV1(expReplicas, target)
+	if appsV1Err == nil {
+		if expReplicas != prevReplicas {
+			k.recordRescaleEvent(target, apiVersion, kind, meta, expReplicas, nil)
+		}
+		return prevReplicas, nil
+	}
+	if !apierrors.IsForbidden(appsV1Err) || (kind != "Deployment" && kind != "ReplicaSet") {
+		k.recordRescaleEvent(target, apiVersion, kind, meta, expReplicas, appsV1Err)
+		return 0, appsV1Err
+	}
+	glog.V(1).Infof("Falling back to extensions/v1beta1, error using apps/v1: %v", appsV1Err)
+
+	const extAPIVersion = "extensions/v1beta1"
 	// Fall back to using the extensions API if we get a forbidden error
 	scale, err := k.getScaleExtensionsV1beta1(&target)
 	if err != nil {
+		evAPIVersion, reportErr := extAPIVersion, err
+		if apierrors.IsNotFound(err) {
+			evAPIVersion = apiVersion
+			reportErr = fmt.Errorf("%v (extensions/v1beta1 fallback: %v)", appsV1Err, err)
+		}
+		k.recordRescaleEvent(target, evAPIVersion, kind, metav1.ObjectMeta{}, expReplicas, reportErr)
 		return 0, err
 	}
 	prevReplicas = scale.Spec.Replicas
@@ -312,10 +489,16 @@ func (k *k8sClient) UpdateTargetReplicas(expReplicas int32, target target) (prev
 			prevReplicas,
 			expReplicas)
 		scale.Spec.Replicas = expReplicas
-		_, err = k.updateScaleExtensionsV1beta1(&target, scale)
+		updatedScale, err := k.updateScaleExtensionsV1beta1(&target, scale)
 		if err != nil {
+			k.recordRescaleEvent(target, extAPIVersion, kind, scale.ObjectMeta, expReplicas, err)
 			return 0, err
 		}
+		resMeta := scale.ObjectMeta
+		if updatedScale != nil {
+			resMeta = mergeScaleMeta(resMeta, updatedScale.ObjectMeta)
+		}
+		k.recordRescaleEvent(target, extAPIVersion, kind, resMeta, expReplicas, nil)
 	}
 	return prevReplicas, nil
 }
@@ -343,18 +526,19 @@ func (k *k8sClient) updateScaleExtensionsV1beta1(target *target, scale *extensio
 	}
 }
 
-func (k *k8sClient) updateReplicasAppsV1(expReplicas int32, target target) (prevReplicas int32, err error) {
+func (k *k8sClient) updateReplicasAppsV1(expReplicas int32, target target) (prevReplicas int32, meta metav1.ObjectMeta, err error) {
 	req, err := requestForTarget(k.clientset.AppsV1().RESTClient().Get(), &target, k.scaleTargets.namespace)
 	if err != nil {
-		return 0, err
+		return 0, metav1.ObjectMeta{}, err
 	}
 
 	scale := &autoscalingv1.Scale{}
 	if err = req.Do(context.TODO()).Into(scale); err != nil {
-		return 0, err
+		return 0, metav1.ObjectMeta{}, err
 	}
 
 	prevReplicas = scale.Spec.Replicas
+	meta = scale.ObjectMeta
 	if expReplicas != prevReplicas {
 		glog.V(0).Infof(
 			"Cluster status: SchedulableNodes[%v], TotalNodes[%v], SchedulableCores[%v], TotalCores[%v]",
@@ -370,14 +554,16 @@ func (k *k8sClient) updateReplicasAppsV1(expReplicas int32, target target) (prev
 		scale.Spec.Replicas = expReplicas
 		req, err = requestForTarget(k.clientset.AppsV1().RESTClient().Put(), &target, k.scaleTargets.namespace)
 		if err != nil {
-			return 0, err
+			return 0, meta, err
 		}
-		if err = req.Body(scale).Do(context.TODO()).Error(); err != nil {
-			return 0, err
+		updatedScale := &autoscalingv1.Scale{}
+		if err = req.Body(scale).Do(context.TODO()).Into(updatedScale); err != nil {
+			return 0, meta, err
 		}
+		meta = mergeScaleMeta(meta, updatedScale.ObjectMeta)
 	}
 
-	return prevReplicas, nil
+	return prevReplicas, meta, nil
 }
 
 func requestForTarget(req *rest.Request, target *target, namespace string) (*rest.Request, error) {

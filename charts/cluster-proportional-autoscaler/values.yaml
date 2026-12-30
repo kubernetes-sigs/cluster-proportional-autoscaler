@@ -28,6 +28,7 @@ nameOverride:
 nodeSelector: {}
 options:
   alsoLogToStdErr:
+  emitEvents: false
   logBacktraceAt:
   logDir:
   #  --v=0: log level for V logs

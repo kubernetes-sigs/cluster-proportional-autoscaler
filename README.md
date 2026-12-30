@@ -37,6 +37,7 @@ Usage of cluster-proportional-autoscaler:
       --leader-elect-lease-duration=15s: Duration that non-leader candidates will wait before forcing acquisition of the leader lease.
       --leader-elect-renew-deadline=10s: Duration that the acting leader will retry refreshing leadership before giving up.
       --leader-elect-retry-period=2s: Duration the LeaderElector clients should wait between tries of actions.
+      --emit-events[=false]: Emit best-effort Kubernetes Events on target rescales, updateMode=Off, and invalid ConfigMap configurations (requires create permission on events).
 ```
 
 ## Running out-of-cluster
@@ -225,6 +226,8 @@ This horizontal cluster proportional autoscaler is a DIY container (because it i
 There is no requirement to run heapster and/or provide CPU resource limits as in HPAs.
 
 The ConfigMap provides the operator with the ability to tune the replica scaling explicitly.
+
+When `--emit-events=true` is set and `events` RBAC `create` permission is granted, Kubernetes Events (`SuccessfulRescale` and `FailedRescale` on scaled targets, plus `InvalidAutoscalerConfig` and `UpdateModeOffRequested` on the ConfigMap) are emitted best-effort.
 
 ## Using NodeLabels
 

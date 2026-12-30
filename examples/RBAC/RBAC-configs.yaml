@@ -35,6 +35,10 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "create"]
+  # Required only when running with --emit-events=true:
+  # - apiGroups: [""]
+  #   resources: ["events"]
+  #   verbs: ["create"]
   # Required only when running with --leader-elect=true:
   # - apiGroups: ["coordination.k8s.io"]
   #   resources: ["leases"]

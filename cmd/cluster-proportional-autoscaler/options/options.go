@@ -53,6 +53,7 @@ type AutoScalerConfig struct {
 	LeaderElectLeaseDuration     time.Duration
 	LeaderElectRenewDeadline     time.Duration
 	LeaderElectRetryPeriod       time.Duration
+	EmitEvents                   bool
 }
 
 // NewAutoScalerConfig returns a Autoscaler config
@@ -195,4 +196,5 @@ func (c *AutoScalerConfig) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&c.LeaderElectLeaseDuration, "leader-elect-lease-duration", c.LeaderElectLeaseDuration, "Duration that non-leader candidates will wait before forcing acquisition of the leader lease.")
 	fs.DurationVar(&c.LeaderElectRenewDeadline, "leader-elect-renew-deadline", c.LeaderElectRenewDeadline, "Duration that the acting leader will retry refreshing leadership before giving up.")
 	fs.DurationVar(&c.LeaderElectRetryPeriod, "leader-elect-retry-period", c.LeaderElectRetryPeriod, "Duration the LeaderElector clients should wait between tries of actions.")
+	fs.BoolVar(&c.EmitEvents, "emit-events", c.EmitEvents, "Emit best-effort Kubernetes Events on target rescales, updateMode=Off, and invalid ConfigMap configurations (requires create permission on events).")
 }

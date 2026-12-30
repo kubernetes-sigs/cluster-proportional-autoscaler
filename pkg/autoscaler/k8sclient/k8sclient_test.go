@@ -18,14 +18,23 @@ package k8sclient
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 func TestGetTarget(t *testing.T) {
@@ -368,5 +377,271 @@ func TestGetTrimmedNodeClients(t *testing.T) {
 	}
 	if node.Status.Phase != "" {
 		t.Errorf("node.Status is not trimmed. Got %+v", node.Status)
+	}
+}
+
+type fakeScaleEventServer struct {
+	mu       sync.Mutex
+	replicas map[string]int32
+	events   []v1.Event
+	onScale  func(method, path string) (code int, reason metav1.StatusReason, msg string)
+	eventErr int
+	srv      *httptest.Server
+}
+
+func newFakeScaleEventServer(t *testing.T, initial map[string]int32) *fakeScaleEventServer {
+	t.Helper()
+	f := &fakeScaleEventServer{replicas: initial}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+			if f.eventErr != 0 {
+				writeAPIStatus(w, f.eventErr, metav1.StatusReasonForbidden, "events forbidden")
+				return
+			}
+			var ev v1.Event
+			if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			f.events = append(f.events, ev)
+			_ = json.NewEncoder(w).Encode(&ev)
+			return
+		}
+
+		if f.onScale != nil {
+			if code, reason, msg := f.onScale(r.Method, r.URL.Path); code != 0 {
+				writeAPIStatus(w, code, reason, msg)
+				return
+			}
+		}
+
+		scaleAPIVersion := "autoscaling/v1"
+		if strings.HasPrefix(r.URL.Path, "/apis/extensions/v1beta1/") {
+			scaleAPIVersion = "extensions/v1beta1"
+		}
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(&autoscalingv1.Scale{
+				TypeMeta:   metav1.TypeMeta{APIVersion: scaleAPIVersion, Kind: "Scale"},
+				ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "kube-system", UID: types.UID("uid-1"), ResourceVersion: "10"},
+				Spec:       autoscalingv1.ScaleSpec{Replicas: f.replicas[r.URL.Path]},
+			})
+			return
+		}
+		if r.Method == http.MethodPut {
+			var sc autoscalingv1.Scale
+			if err := json.NewDecoder(r.Body).Decode(&sc); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			f.replicas[r.URL.Path] = sc.Spec.Replicas
+			sc.TypeMeta = metav1.TypeMeta{APIVersion: scaleAPIVersion, Kind: "Scale"}
+			sc.ResourceVersion = "11"
+			_ = json.NewEncoder(w).Encode(&sc)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func writeAPIStatus(w http.ResponseWriter, code int, reason metav1.StatusReason, msg string) {
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(&metav1.Status{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+		Status:   metav1.StatusFailure,
+		Code:     int32(code),
+		Reason:   reason,
+		Message:  msg,
+	})
+}
+
+func (f *fakeScaleEventServer) newClient(t *testing.T, targets string) *k8sClient {
+	t.Helper()
+	cs, err := kubernetes.NewForConfig(&rest.Config{
+		Host:          f.srv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := getScaleTargets(targets, "kube-system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &k8sClient{
+		scaleTargets:  st,
+		clientset:     cs,
+		clusterStatus: &ClusterStatus{TotalNodes: 10, SchedulableNodes: 8, TotalCores: 40, SchedulableCores: 32},
+		emitEvents:    true,
+	}
+}
+
+func TestUpdateReplicasEvents(t *testing.T) {
+	const deployPath = "/apis/apps/v1/namespaces/kube-system/deployments/my-app/scale"
+	f := newFakeScaleEventServer(t, map[string]int32{deployPath: 2})
+	cli := f.newClient(t, "deployment/my-app")
+
+	// Steady state emits no Event.
+	if err := cli.UpdateReplicas(2); err != nil || len(f.events) != 0 {
+		t.Fatalf("steady state: err=%v events=%d", err, len(f.events))
+	}
+
+	// Rescale emits Normal SuccessfulRescale with cluster status reason and target metadata.
+	if err := cli.UpdateReplicas(4); err != nil {
+		t.Fatalf("UpdateReplicas(4) error = %v", err)
+	}
+	if len(f.events) != 1 || f.events[0].Type != v1.EventTypeNormal || f.events[0].Reason != "SuccessfulRescale" ||
+		f.events[0].InvolvedObject.Kind != "Deployment" || f.events[0].InvolvedObject.APIVersion != "apps/v1" ||
+		f.events[0].InvolvedObject.ResourceVersion != "11" ||
+		!strings.Contains(f.events[0].Message, "New size: 4; reason: cluster status (SchedulableNodes=8, TotalNodes=10, SchedulableCores=32, TotalCores=40)") {
+		t.Fatalf("unexpected SuccessfulRescale event: %+v", f.events)
+	}
+
+	// Repeated identical PUT failures emit once and deduplicate in memory.
+	f.onScale = func(method, _ string) (int, metav1.StatusReason, string) {
+		if method == http.MethodPut {
+			return http.StatusInternalServerError, metav1.StatusReasonInternalError, "scale write failed"
+		}
+		return 0, "", ""
+	}
+	if err := cli.UpdateReplicas(5); err == nil {
+		t.Fatal("expected PUT error")
+	}
+	if err := cli.UpdateReplicas(5); err == nil {
+		t.Fatal("expected second PUT error")
+	}
+	if len(f.events) != 2 || f.events[1].Type != v1.EventTypeWarning || f.events[1].Reason != "FailedRescale" {
+		t.Fatalf("expected 1 deduplicated FailedRescale event, got %+v", f.events)
+	}
+
+	// Event RBAC 403 must be non-fatal to scaling.
+	f.onScale = nil
+	f.eventErr = http.StatusForbidden
+	if err := cli.UpdateReplicas(6); err != nil {
+		t.Fatalf("scaling failed when /events returned 403: %v", err)
+	}
+}
+
+func TestUpdateReplicasMultiTargetAndAPIGroups(t *testing.T) {
+	const (
+		rsPath = "/apis/apps/v1/namespaces/kube-system/replicasets/rs-a/scale"
+		ssPath = "/apis/apps/v1/namespaces/kube-system/statefulsets/ss-c/scale"
+		rcPath = "/api/v1/namespaces/kube-system/replicationcontrollers/rc-b/scale"
+	)
+	f := newFakeScaleEventServer(t, map[string]int32{rsPath: 1, ssPath: 1, rcPath: 1})
+	cli := f.newClient(t, "replicaset/rs-a,statefulset/ss-c,replicationcontroller/rc-b")
+
+	if err := cli.UpdateReplicas(3); err != nil {
+		t.Fatalf("UpdateReplicas(3) error = %v", err)
+	}
+	if len(f.events) != 3 ||
+		f.events[0].InvolvedObject.Kind != "ReplicaSet" || f.events[0].InvolvedObject.APIVersion != "apps/v1" ||
+		f.events[1].InvolvedObject.Kind != "StatefulSet" || f.events[1].InvolvedObject.APIVersion != "apps/v1" ||
+		f.events[2].InvolvedObject.Kind != "ReplicationController" || f.events[2].InvolvedObject.APIVersion != "v1" {
+		t.Fatalf("unexpected multi-target events: %+v", f.events)
+	}
+
+	// ReplicationController 403 must NOT fall back to extensions/v1beta1.
+	f.onScale = func(_, path string) (int, metav1.StatusReason, string) {
+		if path == rcPath {
+			return http.StatusForbidden, metav1.StatusReasonForbidden, "rc forbidden"
+		}
+		return 0, "", ""
+	}
+	if err := cli.UpdateReplicas(4); err == nil {
+		t.Fatal("expected 403 error on ReplicationController")
+	}
+	last := f.events[len(f.events)-1]
+	if last.Reason != "FailedRescale" || last.InvolvedObject.APIVersion != "v1" {
+		t.Fatalf("unexpected RC failure event: %+v", last)
+	}
+}
+
+func TestUpdateReplicasExtensionsV1beta1FallbackEvents(t *testing.T) {
+	const (
+		appsPath = "/apis/apps/v1/namespaces/kube-system/deployments/my-app/scale"
+		extPath  = "/apis/extensions/v1beta1/namespaces/kube-system/deployments/my-app/scale"
+	)
+	f := newFakeScaleEventServer(t, map[string]int32{extPath: 1})
+	f.onScale = func(_, path string) (int, metav1.StatusReason, string) {
+		if path == appsPath {
+			return http.StatusForbidden, metav1.StatusReasonForbidden, "apps/v1 forbidden"
+		}
+		return 0, "", ""
+	}
+	cli := f.newClient(t, "deployment/my-app")
+
+	// Fallback succeeds -> emits SuccessfulRescale against extensions/v1beta1.
+	if err := cli.UpdateReplicas(3); err != nil {
+		t.Fatalf("fallback UpdateReplicas(3) error = %v", err)
+	}
+	if len(f.events) != 1 || f.events[0].Reason != "SuccessfulRescale" || f.events[0].InvolvedObject.APIVersion != "extensions/v1beta1" {
+		t.Fatalf("unexpected fallback success event: %+v", f.events)
+	}
+
+	// Fallback returns 404 (modern K8s 1.16+) -> reports original apps/v1 Forbidden against apps/v1.
+	f.onScale = func(_, path string) (int, metav1.StatusReason, string) {
+		if path == appsPath {
+			return http.StatusForbidden, metav1.StatusReasonForbidden, "apps/v1 forbidden"
+		}
+		return http.StatusNotFound, metav1.StatusReasonNotFound, "extensions/v1beta1 not found"
+	}
+	if err := cli.UpdateReplicas(4); err == nil {
+		t.Fatal("expected error when fallback returns 404")
+	}
+	if len(f.events) != 2 || f.events[1].Reason != "FailedRescale" ||
+		f.events[1].InvolvedObject.APIVersion != "apps/v1" ||
+		!strings.Contains(f.events[1].Message, "apps/v1 forbidden") {
+		t.Fatalf("unexpected 403+404 fallback failure event: %+v", f.events)
+	}
+}
+
+func TestRecordConfigMapEvent(t *testing.T) {
+	f := newFakeScaleEventServer(t, nil)
+	cli := f.newClient(t, "deployment/my-app")
+	cm := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "my-cpa", Namespace: "kube-system", UID: "cm-uid", ResourceVersion: "7"}}
+
+	cli.RecordConfigMapEvent(cm, v1.EventTypeWarning, "InvalidAutoscalerConfig", "bad json")
+	cli.RecordConfigMapEvent(cm, v1.EventTypeWarning, "InvalidAutoscalerConfig", "bad json")
+	if len(f.events) != 1 || f.events[0].InvolvedObject.Kind != "ConfigMap" || f.events[0].Reason != "InvalidAutoscalerConfig" {
+		t.Fatalf("expected 1 deduplicated ConfigMap event, got %+v", f.events)
+	}
+
+	// Bumping ResourceVersion with the same reason/message (e.g. Off->Auto->Off within dedup window) re-emits.
+	cm.ResourceVersion = "8"
+	cli.RecordConfigMapEvent(cm, v1.EventTypeWarning, "InvalidAutoscalerConfig", "bad json")
+	if len(f.events) != 2 || f.events[1].InvolvedObject.ResourceVersion != "8" {
+		t.Fatalf("expected re-emit on ResourceVersion bump, got %+v", f.events)
+	}
+}
+
+func TestEmitEventsDisabledByDefault(t *testing.T) {
+	const deployPath = "/apis/apps/v1/namespaces/kube-system/deployments/my-app/scale"
+	f := newFakeScaleEventServer(t, map[string]int32{deployPath: 2})
+	cli := f.newClient(t, "deployment/my-app")
+	cli.SetEmitEvents(false)
+
+	if err := cli.UpdateReplicas(4); err != nil {
+		t.Fatalf("UpdateReplicas(4) error = %v", err)
+	}
+	cm := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "my-cpa", Namespace: "kube-system", UID: "cm-uid", ResourceVersion: "1"}}
+	cli.RecordConfigMapEvent(cm, v1.EventTypeWarning, "InvalidAutoscalerConfig", "bad json")
+
+	f.onScale = func(method, _ string) (int, metav1.StatusReason, string) {
+		if method == http.MethodPut {
+			return http.StatusInternalServerError, metav1.StatusReasonInternalError, "scale write failed"
+		}
+		return 0, "", ""
+	}
+	if err := cli.UpdateReplicas(5); err == nil {
+		t.Fatal("expected PUT error")
+	}
+	if len(f.events) != 0 {
+		t.Fatalf("expected 0 events when emitEvents=false, got %+v", f.events)
 	}
 }

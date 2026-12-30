@@ -22,7 +22,17 @@ import (
 	v1 "k8s.io/api/core/v1"
 )
 
-var _ = K8sClient(&MockK8sClient{})
+var (
+	_ K8sClient              = (*MockK8sClient)(nil)
+	_ ConfigMapEventRecorder = (*MockK8sClient)(nil)
+)
+
+// RecordedEvent stores an Event emitted during tests.
+type RecordedEvent struct {
+	EventType string
+	Reason    string
+	Message   string
+}
 
 // MockK8sClient implements K8sClientInterface
 type MockK8sClient struct {
@@ -30,8 +40,17 @@ type MockK8sClient struct {
 	NumOfCores        int
 	NumOfReplicas     int
 	ConfigMap         *v1.ConfigMap
+	Events            []RecordedEvent
 	FetchConfigMapFn  func(namespace, configmap string) (*v1.ConfigMap, error)
 	CreateConfigMapFn func(namespace, configmap string, params map[string]string) (*v1.ConfigMap, error)
+}
+
+// RecordConfigMapEvent records an Event on the mock client for test assertions.
+func (k *MockK8sClient) RecordConfigMapEvent(cm *v1.ConfigMap, eventType, reason, message string) {
+	if cm == nil {
+		return
+	}
+	k.Events = append(k.Events, RecordedEvent{EventType: eventType, Reason: reason, Message: message})
 }
 
 // FetchConfigMap mocks fetching the requested configmap from the Apiserver
