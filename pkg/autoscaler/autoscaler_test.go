@@ -882,3 +882,71 @@ current-context: local
 		t.Errorf("Lease request User-Agent = %q, want suffix /leader-election", ua)
 	}
 }
+
+func TestPollAPIServer_ScaleDownStabilization(t *testing.T) {
+	testConfigMap := v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{ResourceVersion: "1"},
+		Data: map[string]string{
+			laddercontroller.ControllerType: `{"nodesToReplicas": [[0, 0], [1, 1], [64, 2], [320, 10]], "includeUnschedulableNodes": true}`,
+		},
+	}
+	mockK8s := &k8sclient.MockK8sClient{ConfigMap: &testConfigMap}
+	fakeClock := testingclock.NewFakeClock(time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC))
+	autoScaler := &AutoScaler{
+		k8sClient:           mockK8s,
+		stabilizer:          newScaleDownStabilizer(30 * time.Second),
+		clock:               fakeClock,
+		pollPeriod:          10 * time.Second,
+		configMapName:       "my-autoscaler",
+		stopCh:              make(chan struct{}),
+		readyCh:             make(chan struct{}, 1),
+		lastPollCycleHealth: newHealthInfo(),
+		healthServer:        mockHealthServer{},
+	}
+
+	steps := []struct {
+		name     string
+		step     time.Duration
+		nodes    int
+		wantRepl int
+	}{
+		{name: "initial scale up", step: 0, nodes: 320, wantRepl: 10},
+		{name: "scale down held inside 30s window", step: 10 * time.Second, nodes: 64, wantRepl: 10},
+		{name: "scale down applied after window expires", step: 21 * time.Second, nodes: 64, wantRepl: 2},
+		{name: "zero nodes bypasses window immediately", step: 4 * time.Second, nodes: 0, wantRepl: 0},
+		{name: "post-zero scale up starts fresh", step: 5 * time.Second, nodes: 1, wantRepl: 1},
+	}
+
+	for _, tc := range steps {
+		mockK8s.NumOfNodes = tc.nodes
+		if tc.step > 0 {
+			fakeClock.Step(tc.step)
+		}
+		if err := autoScaler.pollAPIServer(); err != nil {
+			t.Fatalf("%s: pollAPIServer() error = %v", tc.name, err)
+		}
+		if mockK8s.NumOfReplicas != tc.wantRepl {
+			t.Fatalf("%s: replicas = %d, want %d", tc.name, mockK8s.NumOfReplicas, tc.wantRepl)
+		}
+	}
+
+	// Entering updateMode=Off clears buffered recommendations so resuming Auto within the window does not hold pre-pause peaks.
+	mockK8s.NumOfNodes = 320
+	fakeClock.Step(5 * time.Second)
+	if err := autoScaler.pollAPIServer(); err != nil || mockK8s.NumOfReplicas != 10 {
+		t.Fatalf("pre-pause scale up: err=%v replicas=%d, want 10", err, mockK8s.NumOfReplicas)
+	}
+	testConfigMap.ResourceVersion = "2"
+	testConfigMap.Data["updateMode"] = "Off"
+	mockK8s.NumOfNodes = 64
+	fakeClock.Step(5 * time.Second)
+	if err := autoScaler.pollAPIServer(); err != nil || mockK8s.NumOfReplicas != 10 {
+		t.Fatalf("paused poll: err=%v replicas=%d, want 10", err, mockK8s.NumOfReplicas)
+	}
+	testConfigMap.ResourceVersion = "3"
+	testConfigMap.Data["updateMode"] = "Auto"
+	fakeClock.Step(5 * time.Second)
+	if err := autoScaler.pollAPIServer(); err != nil || mockK8s.NumOfReplicas != 2 {
+		t.Fatalf("post-pause resume: err=%v replicas=%d, want 2", err, mockK8s.NumOfReplicas)
+	}
+}

@@ -47,6 +47,7 @@ type AutoScaler struct {
 	k8sClientInitFn        func() (k8sclient.K8sClient, error)
 	leaderElection         *leaderelection.LeaderElectionConfig
 	controller             controller.Controller
+	stabilizer             *scaleDownStabilizer
 	inUpdateModeOff        bool
 	lastUseDefaultsWarnVer string
 	configMapName          string
@@ -134,10 +135,15 @@ func NewAutoScaler(c *options.AutoScalerConfig) (*AutoScaler, error) {
 		bindAddress:         c.HealthzBindAddress,
 		port:                c.HealthzPort,
 	}
+	var stab *scaleDownStabilizer
+	if c.ScaleDownStabilizationWindowSeconds > 0 {
+		stab = newScaleDownStabilizer(time.Duration(c.ScaleDownStabilizationWindowSeconds) * time.Second)
+	}
 	return &AutoScaler{
 		k8sClient:           newK8sClient,
 		k8sClientInitFn:     initK8sClient,
 		leaderElection:      leaderElection,
+		stabilizer:          stab,
 		configMapName:       c.ConfigMap,
 		defaultParams:       c.DefaultParams,
 		pollPeriod:          time.Second * time.Duration(c.PollPeriodSeconds),
@@ -377,6 +383,9 @@ func (s *AutoScaler) pollAPIServer() error {
 				configMap.Namespace, configMap.Name, configMap.ResourceVersion)
 		}
 		s.lastUseDefaultsWarnVer = ""
+		if s.stabilizer != nil {
+			s.stabilizer.reset()
+		}
 		return nil
 	}
 	s.inUpdateModeOff = false
@@ -405,6 +414,13 @@ func (s *AutoScaler) pollAPIServer() error {
 	if err != nil {
 		glog.Errorf("Error calculating expected replicas number: %v", err)
 		return err
+	}
+	if s.stabilizer != nil {
+		rawReplicas := expReplicas
+		expReplicas = s.stabilizer.stabilize(s.clock.Now(), rawReplicas, clusterStatus.TotalNodes)
+		if expReplicas != rawReplicas {
+			glog.V(2).Infof("Stabilized replica count: %d (raw recommendation: %d, totalNodes: %d)", expReplicas, rawReplicas, clusterStatus.TotalNodes)
+		}
 	}
 	glog.V(4).Infof("Expected replica count: %3d", expReplicas)
 

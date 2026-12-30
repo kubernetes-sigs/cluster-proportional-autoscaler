@@ -211,3 +211,33 @@ func TestLeaderElectFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestScaleDownStabilizationWindowFlags(t *testing.T) {
+	cfg := NewAutoScalerConfig()
+	cfg.Target = "deployment/my-deployment"
+	cfg.ConfigMap = "my-autoscaler"
+	cfg.Namespace = "default"
+	if cfg.ScaleDownStabilizationWindowSeconds != 0 {
+		t.Fatalf("expected default ScaleDownStabilizationWindowSeconds=0, got %d", cfg.ScaleDownStabilizationWindowSeconds)
+	}
+	if err := cfg.ValidateFlags(); err != nil {
+		t.Fatalf("expected default ScaleDownStabilizationWindowSeconds=0 to be valid, got: %v", err)
+	}
+
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	cfg.AddFlags(fs)
+	if err := fs.Parse([]string{"--scale-down-stabilization-window-seconds=30"}); err != nil {
+		t.Fatalf("unexpected flag parse error: %v", err)
+	}
+	if cfg.ScaleDownStabilizationWindowSeconds != 30 {
+		t.Fatalf("expected parsed ScaleDownStabilizationWindowSeconds=30, got %d", cfg.ScaleDownStabilizationWindowSeconds)
+	}
+	if err := cfg.ValidateFlags(); err != nil {
+		t.Fatalf("expected ScaleDownStabilizationWindowSeconds=30 to be valid, got: %v", err)
+	}
+
+	cfg.ScaleDownStabilizationWindowSeconds = -5
+	if err := cfg.ValidateFlags(); err == nil {
+		t.Errorf("expected error for negative --scale-down-stabilization-window-seconds")
+	}
+}
