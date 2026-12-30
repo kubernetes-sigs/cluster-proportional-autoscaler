@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	v1 "k8s.io/api/core/v1"
@@ -33,9 +34,12 @@ import (
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/golang/glog"
 )
+
+const defaultRequestTimeout = 15 * time.Second
 
 // K8sClient - Wraps all needed client functionalities for autoscaler
 type K8sClient interface {
@@ -55,13 +59,22 @@ type K8sClient interface {
 
 // k8sClient - Wraps all Kubernetes API client functionalities
 type k8sClient struct {
-	scaleTargets  *scaleTargets
-	clientset     kubernetes.Interface
-	clusterStatus *ClusterStatus
-	nodeLister    corelisters.NodeLister
-	stopCh        chan struct{}
-	stopOnce      sync.Once
-	compact       *compactNodeSource
+	scaleTargets   *scaleTargets
+	clientset      kubernetes.Interface
+	clusterStatus  *ClusterStatus
+	nodeLister     corelisters.NodeLister
+	stopCh         chan struct{}
+	stopOnce       sync.Once
+	compact        *compactNodeSource
+	requestTimeout time.Duration
+}
+
+func (k *k8sClient) rpcContext() (context.Context, context.CancelFunc) {
+	timeout := k.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 // Stop terminates background node watch/informer goroutines owned by this client.
@@ -192,7 +205,9 @@ func (k *k8sClient) GetNamespace() (namespace string) {
 }
 
 func (k *k8sClient) FetchConfigMap(namespace, configmap string) (*v1.ConfigMap, error) {
-	cm, err := k.clientset.CoreV1().ConfigMaps(namespace).Get(context.TODO(), configmap, metav1.GetOptions{})
+	ctx, cancel := k.rpcContext()
+	defer cancel()
+	cm, err := k.clientset.CoreV1().ConfigMaps(namespace).Get(ctx, configmap, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +219,9 @@ func (k *k8sClient) CreateConfigMap(namespace, configmap string, params map[stri
 	providedConfigMap.ObjectMeta.Name = configmap
 	providedConfigMap.ObjectMeta.Namespace = namespace
 	providedConfigMap.Data = params
-	cm, err := k.clientset.CoreV1().ConfigMaps(namespace).Create(context.TODO(), &providedConfigMap, metav1.CreateOptions{})
+	ctx, cancel := k.rpcContext()
+	defer cancel()
+	cm, err := k.clientset.CoreV1().ConfigMaps(namespace).Create(ctx, &providedConfigMap, metav1.CreateOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +234,9 @@ func (k *k8sClient) UpdateConfigMap(namespace, configmap string, params map[stri
 	providedConfigMap.ObjectMeta.Name = configmap
 	providedConfigMap.ObjectMeta.Namespace = namespace
 	providedConfigMap.Data = params
-	cm, err := k.clientset.CoreV1().ConfigMaps(namespace).Update(context.TODO(), &providedConfigMap, metav1.UpdateOptions{})
+	ctx, cancel := k.rpcContext()
+	defer cancel()
+	cm, err := k.clientset.CoreV1().ConfigMaps(namespace).Update(ctx, &providedConfigMap, metav1.UpdateOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +305,22 @@ func (k *k8sClient) UpdateReplicas(expReplicas int32) (err error) {
 	return nil
 }
 
+func (k *k8sClient) logScaleUpdate(target target, prevReplicas, expReplicas int32) {
+	if k.clusterStatus != nil {
+		glog.V(0).Infof(
+			"Cluster status: SchedulableNodes[%v], TotalNodes[%v], SchedulableCores[%v], TotalCores[%v]",
+			k.clusterStatus.SchedulableNodes,
+			k.clusterStatus.TotalNodes,
+			k.clusterStatus.SchedulableCores,
+			k.clusterStatus.TotalCores)
+	}
+	glog.V(0).Infof("Replicas are not as expected : updating %s/%s from %d to %d",
+		target.kind,
+		target.name,
+		prevReplicas,
+		expReplicas)
+}
+
 func (k *k8sClient) UpdateTargetReplicas(expReplicas int32, target target) (prevReplicas int32, err error) {
 	prevReplicas, err = k.updateReplicasAppsV1(expReplicas, target)
 	if err == nil || !apierrors.IsForbidden(err) {
@@ -293,90 +328,99 @@ func (k *k8sClient) UpdateTargetReplicas(expReplicas int32, target target) (prev
 	}
 	glog.V(1).Infof("Falling back to extensions/v1beta1, error using apps/v1: %v", err)
 
-	// Fall back to using the extensions API if we get a forbidden error
-	scale, err := k.getScaleExtensionsV1beta1(&target)
+	// Fall back to using the extensions API if we get a forbidden error.
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		scale, err := k.getScaleExtensionsV1beta1(&target)
+		if err != nil {
+			return err
+		}
+		prevReplicas = scale.Spec.Replicas
+		if expReplicas == prevReplicas {
+			return nil
+		}
+		scale.Spec.Replicas = expReplicas
+		if _, err := k.updateScaleExtensionsV1beta1(&target, scale); err != nil {
+			if apierrors.IsConflict(err) {
+				glog.V(2).Infof("Retrying extensions/v1beta1 scale update for %s/%s after conflict: %v", target.kind, target.name, err)
+			}
+			return err
+		}
+		k.logScaleUpdate(target, prevReplicas, expReplicas)
+		return nil
+	})
 	if err != nil {
 		return 0, err
-	}
-	prevReplicas = scale.Spec.Replicas
-	if expReplicas != prevReplicas {
-		glog.V(0).Infof(
-			"Cluster status: SchedulableNodes[%v], TotalNodes[%v], SchedulableCores[%v], TotalCores[%v]",
-			k.clusterStatus.SchedulableNodes,
-			k.clusterStatus.TotalNodes,
-			k.clusterStatus.SchedulableCores,
-			k.clusterStatus.TotalCores)
-		glog.V(0).Infof("Replicas are not as expected : updating %s/%s from %d to %d",
-			target.kind,
-			target.name,
-			prevReplicas,
-			expReplicas)
-		scale.Spec.Replicas = expReplicas
-		_, err = k.updateScaleExtensionsV1beta1(&target, scale)
-		if err != nil {
-			return 0, err
-		}
 	}
 	return prevReplicas, nil
 }
 
 func (k *k8sClient) getScaleExtensionsV1beta1(target *target) (*extensionsv1beta1.Scale, error) {
 	opt := metav1.GetOptions{}
+	ctx, cancel := k.rpcContext()
+	defer cancel()
 	switch strings.ToLower(target.kind) {
 	case "deployment", "deployments":
-		return k.clientset.ExtensionsV1beta1().Deployments(k.scaleTargets.namespace).GetScale(context.TODO(), target.name, opt)
+		return k.clientset.ExtensionsV1beta1().Deployments(k.scaleTargets.namespace).GetScale(ctx, target.name, opt)
 	case "replicaset", "replicasets":
-		return k.clientset.ExtensionsV1beta1().ReplicaSets(k.scaleTargets.namespace).GetScale(context.TODO(), target.name, opt)
+		return k.clientset.ExtensionsV1beta1().ReplicaSets(k.scaleTargets.namespace).GetScale(ctx, target.name, opt)
 	default:
 		return nil, fmt.Errorf("unsupported target kind: %v", target.kind)
 	}
 }
 
 func (k *k8sClient) updateScaleExtensionsV1beta1(target *target, scale *extensionsv1beta1.Scale) (*extensionsv1beta1.Scale, error) {
+	ctx, cancel := k.rpcContext()
+	defer cancel()
 	switch strings.ToLower(target.kind) {
 	case "deployment", "deployments":
-		return k.clientset.ExtensionsV1beta1().Deployments(k.scaleTargets.namespace).UpdateScale(context.TODO(), target.name, scale, metav1.UpdateOptions{})
+		return k.clientset.ExtensionsV1beta1().Deployments(k.scaleTargets.namespace).UpdateScale(ctx, target.name, scale, metav1.UpdateOptions{})
 	case "replicaset", "replicasets":
-		return k.clientset.ExtensionsV1beta1().ReplicaSets(k.scaleTargets.namespace).UpdateScale(context.TODO(), target.name, scale, metav1.UpdateOptions{})
+		return k.clientset.ExtensionsV1beta1().ReplicaSets(k.scaleTargets.namespace).UpdateScale(ctx, target.name, scale, metav1.UpdateOptions{})
 	default:
 		return nil, fmt.Errorf("unsupported target kind: %v", target.kind)
 	}
 }
 
 func (k *k8sClient) updateReplicasAppsV1(expReplicas int32, target target) (prevReplicas int32, err error) {
-	req, err := requestForTarget(k.clientset.AppsV1().RESTClient().Get(), &target, k.scaleTargets.namespace)
-	if err != nil {
-		return 0, err
-	}
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		req, err := requestForTarget(k.clientset.AppsV1().RESTClient().Get(), &target, k.scaleTargets.namespace)
+		if err != nil {
+			return err
+		}
 
-	scale := &autoscalingv1.Scale{}
-	if err = req.Do(context.TODO()).Into(scale); err != nil {
-		return 0, err
-	}
+		getCtx, getCancel := k.rpcContext()
+		scale := &autoscalingv1.Scale{}
+		err = req.Do(getCtx).Into(scale)
+		getCancel()
+		if err != nil {
+			return err
+		}
 
-	prevReplicas = scale.Spec.Replicas
-	if expReplicas != prevReplicas {
-		glog.V(0).Infof(
-			"Cluster status: SchedulableNodes[%v], TotalNodes[%v], SchedulableCores[%v], TotalCores[%v]",
-			k.clusterStatus.SchedulableNodes,
-			k.clusterStatus.TotalNodes,
-			k.clusterStatus.SchedulableCores,
-			k.clusterStatus.TotalCores)
-		glog.V(0).Infof("Replicas are not as expected : updating %s/%s from %d to %d",
-			target.kind,
-			target.name,
-			prevReplicas,
-			expReplicas)
+		prevReplicas = scale.Spec.Replicas
+		if expReplicas == prevReplicas {
+			return nil
+		}
+
 		scale.Spec.Replicas = expReplicas
 		req, err = requestForTarget(k.clientset.AppsV1().RESTClient().Put(), &target, k.scaleTargets.namespace)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		if err = req.Body(scale).Do(context.TODO()).Error(); err != nil {
-			return 0, err
+		putCtx, putCancel := k.rpcContext()
+		err = req.Body(scale).Do(putCtx).Error()
+		putCancel()
+		if err != nil {
+			if apierrors.IsConflict(err) {
+				glog.V(2).Infof("Retrying scale update for %s/%s after conflict: %v", target.kind, target.name, err)
+			}
+			return err
 		}
+		k.logScaleUpdate(target, prevReplicas, expReplicas)
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
-
 	return prevReplicas, nil
 }
 
